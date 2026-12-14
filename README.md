@@ -7,6 +7,7 @@ no Whisper step. The models it saves load directly in AllTalk.
 |---|---|
 | `train_xtts.py` | The trainer |
 | `test_model.py` | Loads a saved model the way AllTalk does and speaks a line |
+| `hf_sync.py` | Encrypted transfer of the dataset and models through a Hugging Face repo |
 | `setup_linux.sh` | Builds the Python 3.11 environment on a Linux GPU box |
 | `requirements.txt`, `constraints.txt` | Pinned versions (torch 2.2.2 CUDA 12.1, TTS 0.22.0, trainer 0.0.36) |
 
@@ -28,25 +29,49 @@ no Whisper step. The models it saves load directly in AllTalk.
 
 ## Run it on a rented Linux GPU
 
+The dataset goes up, and the models come back, through a Hugging Face repo. Everything is
+AES-256 encrypted with a key file you keep, so the repo can be public without exposing
+anything. Uploading needs a write token in `HF_TOKEN`.
+
+On your PC, once:
+
+```bash
+python hf_sync.py make-key key.txt
+python hf_sync.py put-data --repo YOUR_USER/YOUR_REPO --key-file key.txt --dataset D:/data/my-voice
+```
+
+On the GPU box:
+
 ```bash
 git clone https://github.com/tanfarou/XTTS-V2-Trainer.git
 cd XTTS-V2-Trainer
 bash setup_linux.sh
 source .venv/bin/activate
 
-# dataset: one tar in a private Hugging Face dataset repo
-huggingface-cli login
-huggingface-cli download YOUR_USER/YOUR_DATASET_REPO my-voice.tar --repo-type dataset --local-dir data
-tar -xf data/my-voice.tar -C data
+read -rs KEY && printf %s "$KEY" > key.txt      # paste the contents of your key file, press Enter
+read -rs HF_TOKEN && export HF_TOKEN            # paste a write token, press Enter
 
-# train inside tmux so a dropped SSH session does not stop it
-tmux new -s train
+python hf_sync.py get-data --repo YOUR_USER/YOUR_REPO --key-file key.txt --dest data
 python train_xtts.py --dataset data/my-voice --base-model base/xttsv2_2.0.2 --download-base \
-    --name my-voice --epochs 10 --batch-size 4
+    --name my-voice --epochs 10 --push-repo YOUR_USER/YOUR_REPO --key-file key.txt
 ```
 
+Run it in a session that survives a dropped connection (a remote desktop terminal, or `tmux`).
 `--download-base` fetches the public XTTS 2.0.2 base from `coqui/XTTS-v2`. To continue from
 one of your own fine-tunes instead, put its folder on the box and point `--base-model` at it.
+`--push-repo` uploads each epoch's model and the test-sentence samples as soon as the epoch
+is saved, so nothing is lost if the box goes away.
+
+Back on your PC, at any time during or after training:
+
+```bash
+python hf_sync.py pull --repo YOUR_USER/YOUR_REPO --key-file key.txt \
+    --base-model PATH/alltalk_tts/models/xttsv2_2.0.2 --dest PATH/alltalk_tts/models
+```
+
+This downloads the epochs you do not have yet, decrypts them and builds AllTalk-ready model
+folders. Samples and `progress.csv` land in `runs/<name>/`. Add `--epochs 4 6 8` to fetch
+only some epochs.
 
 ## What comes out
 
@@ -59,16 +84,7 @@ out/
 ```
 
 Listen to `samples/` to choose epochs. The lowest eval loss is usually not the best-sounding
-epoch, so compare by ear. Copy a chosen `models/<name>-eNN` folder into AllTalk's `models/`.
-
-To bring models home, push the ones you want to a private model repo from the GPU box and
-download them on your PC:
-
-```bash
-huggingface-cli upload YOUR_USER/YOUR_MODEL_REPO out/models/my-voice-e06 my-voice-e06 --private
-```
-
-Try a model on the box first:
+epoch, so compare by ear. Try a model on the box with:
 
 ```bash
 python test_model.py --model out/models/my-voice-e06 --ref out/samples/reference_0.wav --text "Hello there."
@@ -86,6 +102,7 @@ python test_model.py --model out/models/my-voice-e06 --ref out/samples/reference
 | `--save-every`, `--save-from` | 1, 1 | Which epochs to save; the last one is always saved |
 | `--speaker-ref` | auto | Reference wav for the test sentences |
 | `--test-sentences-file` | built-in | One sentence per line |
+| `--push-repo`, `--key-file` | off | Push each saved epoch to a Hugging Face repo, encrypted |
 | `--full-checkpoints` | off | Also keep Coqui's 5.3 GB resumable checkpoints |
 | `--limit-train`, `--limit-eval` | off | Use the first N clips, for a quick smoke test |
 

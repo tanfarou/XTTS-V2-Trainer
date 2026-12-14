@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 
 os.environ.setdefault("TRAINER_TELEMETRY", "0")
+# The Coqui trainer is single-GPU here; on a multi-GPU box use the first card unless told otherwise.
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 
 BASE_FILES = ["model.pth", "config.json", "vocab.json", "dvae.pth", "mel_stats.pth"]
 OPTIONAL_BASE_FILES = ["speakers_xtts.pth"]
@@ -77,6 +79,9 @@ def parse_args():
     p.add_argument("--test-sentences-file", default=None, help="Text file with one test sentence per line")
     p.add_argument("--no-samples", action="store_true", help="Do not render test sentences each epoch")
     p.add_argument("--full-checkpoints", action="store_true", help="Also keep Coqui's 5.3 GB resumable checkpoints (best + every 1000 steps)")
+    p.add_argument("--push-repo", default=None, help="Hugging Face repo (USER/NAME) to push each saved epoch to, encrypted; needs --key-file and a write token in HF_TOKEN")
+    p.add_argument("--push-repo-type", default="dataset", choices=["dataset", "model"])
+    p.add_argument("--key-file", default=None, help="Encryption key file for --push-repo (see hf_sync.py make-key)")
     p.add_argument("--limit-train", type=int, default=0, help="Use only the first N training clips (smoke tests)")
     p.add_argument("--limit-eval", type=int, default=0, help="Use only the first N eval clips (smoke tests)")
     return p.parse_args()
@@ -194,6 +199,21 @@ def main():
     train_meta = find_meta(dataset, args.train_meta, TRAIN_META_NAMES, "training")
     eval_meta = find_meta(dataset, args.eval_meta, EVAL_META_NAMES, "eval")
     ensure_base_model(base_dir, args.download_base)
+
+    # Optional: push every saved epoch to Hugging Face in the background (checked before any GPU time is spent).
+    uploader = None
+    if args.push_repo:
+        from concurrent.futures import ThreadPoolExecutor
+
+        import hf_sync
+
+        if not args.key_file:
+            sys.exit("--push-repo needs --key-file")
+        push_key = hf_sync.check_key(args.key_file)
+        hf_sync.find_openssl()
+        hf_sync.check_write_access(args.push_repo, args.push_repo_type)
+        uploader = ThreadPoolExecutor(max_workers=1)
+        log(f"Each saved epoch will be pushed (encrypted) to {args.push_repo}")
 
     # Heavy imports happen here so --help stays fast and data loader workers start light.
     import soundfile as sf
@@ -364,6 +384,13 @@ def main():
                 link_or_copy(base_dir / fname, target / fname)
         return target
 
+    def push_epoch(target):
+        try:
+            hf_sync.push_model(args.push_repo, push_key, target, args.push_repo_type)
+            hf_sync.push_samples(args.push_repo, push_key, out_dir, name, args.push_repo_type)
+        except Exception as exc:  # an upload problem must not stop training
+            log(f"WARNING: push of {target.name} failed: {exc!r} (retry later with: python hf_sync.py push)")
+
     def on_epoch_end(trainer):
         epoch = trainer.epochs_done + 1
         ev = dict(trainer.keep_avg_eval.avg_values) if trainer.keep_avg_eval is not None else {}
@@ -386,6 +413,8 @@ def main():
                 target = save_compact_model(trainer, epoch, {"train_loss": row["train_loss"], "eval_loss": row["eval_loss"]})
                 row["saved_model"] = target.name
                 log(f"Epoch {epoch}: saved {target}")
+                if uploader is not None:
+                    uploader.submit(push_epoch, target)
             except Exception as exc:
                 log(f"WARNING: could not save the epoch {epoch} model: {exc!r}")
         progress_rows.append(row)
@@ -416,6 +445,10 @@ def main():
         callbacks={"on_epoch_end": on_epoch_end},
     )
     trainer.fit()
+
+    if uploader is not None:
+        log("Waiting for the remaining uploads to finish ...")
+        uploader.shutdown(wait=True)
 
     log(f"Finished in {(time.time() - started) / 60:.1f} min")
     scored = [r for r in progress_rows if r["eval_loss"] is not None]
