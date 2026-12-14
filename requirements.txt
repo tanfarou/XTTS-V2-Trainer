@@ -1,0 +1,15 @@
+# Installed on top of torch 2.2.2 / torchaudio 2.2.2 (cu121) - see setup_linux.sh.
+# Every other package version is pinned by constraints.txt, which is a freeze of the
+# AllTalk environment these versions were taken from.
+# librosa 0.10.1 imports pkg_resources, which a fresh uv environment does not include.
+setuptools==75.8.2
+TTS==0.22.0
+trainer==0.0.36
+coqpit==0.0.17
+transformers==4.39.1
+tokenizers==0.15.2
+numpy==1.26.4
+pandas==1.5.3
+soundfile==0.12.1
+tensorboard==2.16.2
+huggingface-hub==0.22.1
