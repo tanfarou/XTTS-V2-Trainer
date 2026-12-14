@@ -113,10 +113,40 @@ def check_write_access(repo, repo_type):
 
 
 def download(api, repo, repo_type, filename, work_dir):
-    """Download one file into a throwaway cache under work_dir and return its path."""
-    from huggingface_hub import hf_hub_download
+    """Download one file into work_dir and return its path. A stalled connection times out and
+    the download resumes where it stopped, instead of hanging."""
+    import time
 
-    return hf_hub_download(repo, filename, repo_type=repo_type, cache_dir=str(work_dir), token=False if _ANONYMOUS else None)
+    import requests
+    from huggingface_hub import hf_hub_url
+    from huggingface_hub.utils import build_hf_headers
+
+    url = hf_hub_url(repo, filename, repo_type=repo_type)
+    headers = build_hf_headers(token=False if _ANONYMOUS else None)
+    dst = Path(work_dir) / Path(filename).name
+    dst.unlink(missing_ok=True)
+    done, last_error = 0, None
+    for attempt in range(8):
+        try:
+            request_headers = dict(headers, Range=f"bytes={done}-") if done else headers
+            with requests.get(url, headers=request_headers, stream=True, timeout=(15, 60)) as response:
+                response.raise_for_status()
+                if done and response.status_code != 206:  # server ignored the range: start over
+                    done = 0
+                expected = done + int(response.headers.get("Content-Length") or 0)
+                with open(dst, "ab" if done else "wb") as fh:
+                    for chunk in response.iter_content(4 * 1024 * 1024):
+                        fh.write(chunk)
+                        done += len(chunk)
+            if done >= expected:
+                return str(dst)
+            last_error = f"connection closed at {done} of {expected} bytes"
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+            last_error = repr(exc)
+            done = dst.stat().st_size if dst.exists() else 0
+        log(f"Download of {filename} interrupted ({last_error}); retrying from {done / 1e6:.0f} MB")
+        time.sleep(min(30, 3 * (attempt + 1)))
+    raise RuntimeError(f"Could not download {filename}: {last_error}")
 
 
 def upload_encrypted(api, repo, repo_type, src, remote_path, key_file, message):
