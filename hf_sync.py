@@ -118,15 +118,17 @@ def download(api, repo, repo_type, filename, work_dir):
     import time
 
     import requests
+    import urllib3
     from huggingface_hub import hf_hub_url
     from huggingface_hub.utils import build_hf_headers
 
     url = hf_hub_url(repo, filename, repo_type=repo_type)
-    headers = build_hf_headers(token=False if _ANONYMOUS else None)
+    headers = dict(build_hf_headers(token=False if _ANONYMOUS else None))
+    headers["Accept-Encoding"] = "identity"
     dst = Path(work_dir) / Path(filename).name
     dst.unlink(missing_ok=True)
-    done, last_error = 0, None
-    for attempt in range(8):
+    done, last_error, attempt, mark = 0, None, 0, 0
+    while attempt < 8:
         try:
             request_headers = dict(headers, Range=f"bytes={done}-") if done else headers
             with requests.get(url, headers=request_headers, stream=True, timeout=(15, 60)) as response:
@@ -134,18 +136,32 @@ def download(api, repo, repo_type, filename, work_dir):
                 if done and response.status_code != 206:  # server ignored the range: start over
                     done = 0
                 expected = done + int(response.headers.get("Content-Length") or 0)
+                window_start, window_bytes = time.time(), 0
                 with open(dst, "ab" if done else "wb") as fh:
-                    for chunk in response.iter_content(4 * 1024 * 1024):
+                    # read1 returns whatever has arrived, so a connection that only trickles
+                    # (which never trips the read timeout) is noticed here and replaced.
+                    read1 = getattr(response.raw, "read1", None)
+                    stream = iter(lambda: read1(1024 * 1024), b"") if read1 else response.iter_content(64 * 1024)
+                    for chunk in stream:
                         fh.write(chunk)
                         done += len(chunk)
+                        window_bytes += len(chunk)
+                        if time.time() - window_start >= 30:
+                            if window_bytes < 3 * 1024 * 1024 and done < expected:
+                                raise requests.Timeout(f"only {window_bytes / 1e6:.1f} MB in 30 s")
+                            window_start, window_bytes = time.time(), 0
             if done >= expected:
                 return str(dst)
             last_error = f"connection closed at {done} of {expected} bytes"
-        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError,
+                urllib3.exceptions.HTTPError, OSError) as exc:
             last_error = repr(exc)
             done = dst.stat().st_size if dst.exists() else 0
+        if done - mark > 20 * 1024 * 1024:  # it made progress: do not count this against the limit
+            attempt = 0
+        attempt, mark = attempt + 1, done
         log(f"Download of {filename} interrupted ({last_error}); retrying from {done / 1e6:.0f} MB")
-        time.sleep(min(30, 3 * (attempt + 1)))
+        time.sleep(min(30, 3 * attempt))
     raise RuntimeError(f"Could not download {filename}: {last_error}")
 
 
@@ -252,17 +268,32 @@ def cmd_pull(args):
         names = [n for n in names if epoch_of(n) in args.epochs]
     if not names:
         log("No matching models in the repo.")
-    for name in names:
+
+    def pull_one(name):
         target = dest / name
-        if (target / "model.pth").is_file() and not args.force:
-            log(f"{name} already exists in {dest}")
-            continue
         log(f"Pulling {name} ...")
         fetch_decrypted(api, args.repo, args.repo_type, f"models/{name}/model.pth.enc", target / "model.pth", key, files)
         for fname in SHARED_FILES:
             if (base / fname).is_file():
                 shutil.copy2(base / fname, target / fname)
         log(f"Ready: {target}")
+
+    todo = []
+    for name in names:
+        if (dest / name / "model.pth").is_file() and not args.force:
+            log(f"{name} already exists in {dest}")
+        else:
+            todo.append(name)
+    failed = []
+    if todo:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            futures = {name: pool.submit(pull_one, name) for name in todo}
+        for name, future in futures.items():
+            if future.exception() is not None:
+                failed.append(name)
+                log(f"FAILED {name}: {future.exception()!r}")
     runs = sorted({re.sub(r"-e\d+$", "", n) for n in names} | ({args.name} if args.name else set()))
     for run in runs:
         remote = f"runs/{run}/samples.tar.enc"
@@ -276,6 +307,8 @@ def cmd_pull(args):
             extract_all(tar, samples_dest)
         tar_path.unlink()
         log(f"Samples and progress for {run}: {samples_dest}")
+    if failed:
+        sys.exit(f"{len(failed)} model(s) failed: {', '.join(failed)}. Run the same command again to retry them.")
 
 
 # --- dataset ------------------------------------------------------------------------
@@ -366,6 +399,7 @@ def main():
     p.add_argument("--dest", required=True, help="Where the model folders go, e.g. AllTalk's models folder")
     p.add_argument("--name", default=None, help="Only this run name")
     p.add_argument("--epochs", type=int, nargs="*", help="Only these epochs (default: all)")
+    p.add_argument("--jobs", type=int, default=4, help="Models downloaded at the same time")
     p.add_argument("--samples-dest", default="runs", help="Where samples and progress.csv are unpacked")
     p.add_argument("--force", action="store_true", help="Download models that already exist locally")
     p.set_defaults(func=cmd_pull)
